@@ -1,0 +1,17 @@
+services:
+  distly:
+    build: .
+    ports:
+      - "3180:3180"
+    environment:
+      TZ: Asia/Shanghai
+      # 按需设置固定访问地址与初始/重置管理 Token：
+      # DISTLY_BASE_URL: https://distly.example.com
+      # DISTLY_ADMIN_TOKEN: change-me
+      # DISTLY_SECRET_KEY: 32-byte-random-secret
+    volumes:
+      - distly-data:/data
+    restart: unless-stopped
+
+volumes:
+  distly-data:

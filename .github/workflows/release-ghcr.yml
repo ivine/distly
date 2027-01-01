@@ -1,0 +1,359 @@
+name: 发布 GHCR 镜像
+
+on:
+  push:
+    tags:
+      - "v[1-9]*.*.*"
+      - "!v*.*.*-*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 镜像版本号（严格 X.Y.Z，不含 v 前缀）
+        type: string
+        default: "0.1.0"
+        required: true
+      publish:
+        description: 是否发布并推送镜像到 GHCR
+        type: boolean
+        default: true
+      update_latest:
+        description: 是否防回退更新 latest（仅双架构发布生效）
+        type: boolean
+        default: false
+      arch:
+        description: 构建架构范围
+        type: choice
+        options:
+          - both
+          - amd64
+          - arm64
+        default: both
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-ghcr-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/ivine/distly
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      publish: ${{ steps.resolve.outputs.publish }}
+      update_latest: ${{ steps.resolve.outputs.update_latest }}
+      arches: ${{ steps.resolve.outputs.arches }}
+      dual: ${{ steps.resolve.outputs.dual }}
+      matrix: ${{ steps.resolve.outputs.matrix }}
+    steps:
+      - name: 解析并校验版本与发布参数
+        id: resolve
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+          INPUT_UPDATE_LATEST: ${{ inputs.update_latest }}
+          INPUT_ARCH: ${{ inputs.arch }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            if [[ ! "$REF_NAME" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+              echo "仅允许严格的 vX.Y.Z 正式标签（不含预发布后缀）" >&2
+              exit 1
+            fi
+            if (( 10#${BASH_REMATCH[1]} < 1 )); then
+              echo "仅允许主版本号大于等于 1 的标签（v1.0.0 及以上）" >&2
+              exit 1
+            fi
+            version="${REF_NAME#v}"
+            publish="true"
+            update_latest="true"
+            arch_sel="both"
+          else
+            if [[ ! "$INPUT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "version 必须为严格的 X.Y.Z 数字点分三段格式（不含 v 前缀或预发布后缀）" >&2
+              exit 1
+            fi
+            version="$INPUT_VERSION"
+            publish="$INPUT_PUBLISH"
+            update_latest="$INPUT_UPDATE_LATEST"
+            arch_sel="$INPUT_ARCH"
+          fi
+          if [[ "$publish" != "true" && "$publish" != "false" ]]; then
+            echo "publish 参数非法：$publish" >&2
+            exit 1
+          fi
+          if [[ "$update_latest" != "true" && "$update_latest" != "false" ]]; then
+            echo "update_latest 参数非法：$update_latest" >&2
+            exit 1
+          fi
+          case "$arch_sel" in
+            both) arches="amd64,arm64"; dual="true" ;;
+            amd64) arches="amd64"; dual="false" ;;
+            arm64) arches="arm64"; dual="false" ;;
+            *) echo "arch 参数非法：$arch_sel" >&2; exit 1 ;;
+          esac
+          matrix="$(ARCH_SEL="$arch_sel" python3 - <<'PY'
+          import json, os
+          all_items = {
+              "amd64": {"arch": "amd64", "platform": "linux/amd64", "runner": "ubuntu-24.04"},
+              "arm64": {"arch": "arm64", "platform": "linux/arm64", "runner": "ubuntu-24.04-arm"},
+          }
+          sel = os.environ["ARCH_SEL"]
+          keys = ["amd64", "arm64"] if sel == "both" else [sel]
+          print(json.dumps({"include": [all_items[k] for k in keys]}, separators=(",", ":")))
+          PY
+          )"
+          {
+            echo "version=$version"
+            echo "publish=$publish"
+            echo "update_latest=$update_latest"
+            echo "arches=$arches"
+            echo "dual=$dual"
+            echo "matrix=$matrix"
+          } >> "$GITHUB_OUTPUT"
+          echo "解析结果：version=$version publish=$publish update_latest=$update_latest arches=$arches dual=$dual"
+
+  verify:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - run: bun install --frozen-lockfile
+      - run: bun run typecheck
+      - run: bun run test
+
+  build-and-test:
+    name: Build & Test (${{ matrix.arch == 'arm64' && 'ARM64' || 'AMD64' }})
+    needs: [prepare, verify]
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: 构建 ${{ matrix.platform }} 镜像（不登录、不推送）
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          push: false
+          load: true
+          tags: ${{ env.IMAGE }}:build-${{ env.VERSION }}-${{ matrix.arch }}
+          labels: |
+            org.opencontainers.image.version=${{ env.VERSION }}
+          cache-from: type=gha,scope=release-${{ matrix.arch }}
+          cache-to: type=gha,scope=release-${{ matrix.arch }},mode=max
+      - name: 验证架构与容器健康并导出镜像 artifact
+        shell: bash
+        env:
+          ARCH_IMAGE: ${{ env.IMAGE }}:build-${{ env.VERSION }}-${{ matrix.arch }}
+          EXPECT_PLATFORM: ${{ matrix.platform }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          actual_platform="$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$ARCH_IMAGE")"
+          if [[ "$actual_platform" != "$EXPECT_PLATFORM" ]]; then
+            echo "镜像架构不符：期望 $EXPECT_PLATFORM，实际 $actual_platform" >&2
+            exit 1
+          fi
+          name="distly-verify-${ARCH}-$$"
+          token="$(openssl rand -hex 32)"
+          cleanup() {
+            docker rm -f "$name" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          docker run -d --name "$name" -e DISTLY_ADMIN_TOKEN="$token" -p 127.0.0.1::3180 "$ARCH_IMAGE" >/dev/null
+          healthy=0
+          status=""
+          for _ in $(seq 1 40); do
+            status="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$name")"
+            if [[ "$status" == "healthy" ]]; then
+              healthy=1
+              break
+            fi
+            if [[ "$status" == "exited" || "$status" == "dead" ]]; then
+              break
+            fi
+            sleep 2
+          done
+          if [[ "$healthy" != "1" ]]; then
+            echo "容器健康检查未通过，状态：$status" >&2
+            exit 1
+          fi
+          port="$(docker port "$name" 3180/tcp | head -n1 | awk -F: '{print $NF}')"
+          curl -fsS -o /dev/null "http://127.0.0.1:${port}/api/health"
+          cleanup
+          trap - EXIT
+          mkdir -p dist
+          docker save "$ARCH_IMAGE" | gzip -c > "dist/${ARCH}.tar.gz"
+      - name: 上传已验证镜像 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: image-${{ matrix.arch }}
+          path: dist/${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: [prepare, build-and-test]
+    if: >-
+      needs.build-and-test.result == 'success' &&
+      needs.prepare.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      ARCHES: ${{ needs.prepare.outputs.arches }}
+      DUAL: ${{ needs.prepare.outputs.dual }}
+    steps:
+      - name: 下载 amd64 镜像 artifact
+        if: contains(needs.prepare.outputs.arches, 'amd64')
+        uses: actions/download-artifact@v4
+        with:
+          name: image-amd64
+          path: artifacts/amd64
+      - name: 下载 arm64 镜像 artifact
+        if: contains(needs.prepare.outputs.arches, 'arm64')
+        uses: actions/download-artifact@v4
+        with:
+          name: image-arm64
+          path: artifacts/arm64
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: 加载已测镜像并发布架构标签与版本 manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "版本号格式非法：$VERSION" >&2
+            exit 1
+          fi
+          IFS=',' read -ra arch_list <<< "$ARCHES"
+          for arch in "${arch_list[@]}"; do
+            gunzip -c "artifacts/${arch}/${arch}.tar.gz" | docker load
+            ref="$IMAGE:build-$VERSION-$arch"
+            platform="$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$ref")"
+            if [[ "$platform" != "linux/$arch" ]]; then
+              echo "加载后镜像架构不符：$ref 为 $platform" >&2
+              exit 1
+            fi
+            docker tag "$ref" "$IMAGE:$VERSION-$arch"
+            docker push "$IMAGE:$VERSION-$arch"
+          done
+          if [[ "$DUAL" == "true" ]]; then
+            docker buildx imagetools create \
+              --tag "$IMAGE:$VERSION" \
+              "$IMAGE:$VERSION-amd64" "$IMAGE:$VERSION-arm64"
+            docker buildx imagetools inspect "$IMAGE:$VERSION" --raw | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          platforms = {(m.get("platform", {}).get("os"), m.get("platform", {}).get("architecture")) for m in data.get("manifests", [])}
+          expected = {("linux", "amd64"), ("linux", "arm64")}
+          if not expected.issubset(platforms):
+              raise SystemExit(f"manifest 平台不完整: {platforms}")
+          '
+          else
+            echo "单架构发布：仅推送架构专属标签，不更新 $IMAGE:$VERSION 多架构标签"
+          fi
+
+  update-latest:
+    needs: [prepare, publish]
+    if: >-
+      needs.publish.result == 'success' &&
+      needs.prepare.outputs.publish == 'true' &&
+      needs.prepare.outputs.update_latest == 'true' &&
+      needs.prepare.outputs.dual == 'true'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: release-ghcr-latest
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: 按版本防旧更新 latest 并校验 digest 一致
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "版本号格式非法：$VERSION" >&2
+            exit 1
+          fi
+          version="$VERSION"
+          target_version="$version"
+          inspect_err="$(mktemp)"
+          if docker buildx imagetools inspect "$IMAGE:latest" --raw >/dev/null 2>"$inspect_err"; then
+            rm -f "$inspect_err"
+            if ! docker pull -q "$IMAGE:latest" >/dev/null; then
+              echo "拉取现有 latest 镜像失败，停止更新 latest" >&2
+              exit 1
+            fi
+            latest_label="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' "$IMAGE:latest")"
+            latest_version="${latest_label#v}"
+            if [[ ! "$latest_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "现有 latest 版本标签无效：${latest_label}，停止更新 latest" >&2
+              exit 1
+            fi
+            cmp="$(python3 -c '
+          import sys
+          a = tuple(int(x) for x in sys.argv[1].split("."))
+          b = tuple(int(x) for x in sys.argv[2].split("."))
+          print("lt" if a < b else ("gt" if a > b else "eq"))
+          ' "$version" "$latest_version")"
+            if [[ "$cmp" == "lt" ]]; then
+              echo "当前版本 $version 低于 latest 版本 ${latest_version}，跳过更新 latest（版本标签已发布）"
+              target_version="$latest_version"
+            fi
+          else
+            inspect_output="$(cat "$inspect_err")"
+            rm -f "$inspect_err"
+            repo_path_re="$(printf '%s' "${IMAGE#*/}" | sed 's/[.[\*^$]/\\&/g')"
+            if grep -Eiq 'manifest[[:space:]]+unknown' <<<"$inspect_output" || \
+              grep -Fiq -- "$IMAGE:latest: not found" <<<"$inspect_output" || \
+              { grep -E "/v2/${repo_path_re}/manifests/latest([:?[:space:]\"']|$)" <<<"$inspect_output" | grep -q '404'; }; then
+              echo "latest manifest 不存在，将首次创建"
+            else
+              echo "检查 latest manifest 失败（非 manifest 不存在），停止更新：$inspect_output" >&2
+              exit 1
+            fi
+          fi
+          if [[ "$target_version" == "$version" ]]; then
+            docker buildx imagetools create --tag "$IMAGE:latest" "$IMAGE:$version"
+          fi
+          target_digest="$(docker buildx imagetools inspect "$IMAGE:$target_version" --raw | sha256sum | awk '{print $1}')"
+          latest_digest="$(docker buildx imagetools inspect "$IMAGE:latest" --raw | sha256sum | awk '{print $1}')"
+          if [[ "$target_digest" != "$latest_digest" ]]; then
+            echo "latest digest ($latest_digest) 与目标版本 $target_version digest ($target_digest) 不一致" >&2
+            exit 1
+          fi
